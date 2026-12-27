@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck sqlite3
+      - name: ShellCheck
+        run: shellcheck -x bin/health-monitor lib/*.sh tests/*.sh
+      - name: Tests
+        run: ./tests/run-tests.sh
+      - name: Run on a real system
+        run: |
+          # 1 (WARNING) and 2 (CRITICAL) are valid results here.
+          code=0
+          ./bin/health-monitor --format json >report.json || code=$?
+          python3 -m json.tool report.json
+          test "$code" -le 2

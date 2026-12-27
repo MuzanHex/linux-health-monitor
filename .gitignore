@@ -1,0 +1,4 @@
+# Never commit credentials or collected data.
+secrets
+*.db
+report.json

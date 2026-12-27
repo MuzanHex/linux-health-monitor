@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Linux Health Monitor: checks system health and writes reports.
+set -uo pipefail
+export LC_ALL=C
+
+readonly HM_VERSION=0.3.0
+HM_PROGRAM=$(readlink -f -- "${BASH_SOURCE[0]}")
+HM_ROOT=$(dirname -- "$(dirname -- "$HM_PROGRAM")")
+
+# shellcheck source=lib/common.sh
+source "$HM_ROOT/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$HM_ROOT/lib/config.sh"
+# shellcheck source=lib/collect.sh
+source "$HM_ROOT/lib/collect.sh"
+# shellcheck source=lib/alerts.sh
+source "$HM_ROOT/lib/alerts.sh"
+# shellcheck source=lib/history.sh
+source "$HM_ROOT/lib/history.sh"
+# shellcheck source=lib/events.sh
+source "$HM_ROOT/lib/events.sh"
+# shellcheck source=lib/logs.sh
+source "$HM_ROOT/lib/logs.sh"
+# shellcheck source=lib/notify.sh
+source "$HM_ROOT/lib/notify.sh"
+# shellcheck source=lib/report.sh
+source "$HM_ROOT/lib/report.sh"
+# shellcheck source=lib/schedule.sh
+source "$HM_ROOT/lib/schedule.sh"
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  health-monitor [check] [--format text|json] [--save] [--quiet] [--config FILE]
+  health-monitor history [--config FILE]
+  health-monitor notify-test [--config FILE]
+  health-monitor schedule install [--every MINUTES] [--with cron|systemd] [--config FILE]
+  health-monitor schedule status | remove
+
+Options:
+  --format FORMAT  Output format: text (default) or json
+  --save           Save reports and history to REPORT_DIR
+  --quiet          Print nothing (use with --save)
+  --config FILE    Use this configuration file
+  --every MINUTES  How often to run (default: 5)
+  --with METHOD    Schedule with cron (default) or systemd (a user timer)
+  -h, --help       Show this help
+  --version        Show the version
+
+Exit codes: 0 OK, 1 WARNING, 2 CRITICAL, 3 error
+USAGE
+}
+
+find_config() {
+    local user_config="${XDG_CONFIG_HOME:-$HOME/.config}/linux-health-monitor/health-monitor.conf"
+    if [[ -f $user_config ]]; then
+        printf '%s' "$user_config"
+    else
+        printf '%s' "$HM_ROOT/config/health-monitor.conf"
+    fi
+}
+
+main() {
+    local command=check action="" format=text save=no quiet=no config="" every=5 method=cron
+
+    case ${1:-} in
+        check) shift ;;
+        history | notify-test) command=$1; shift ;;
+        schedule)
+            command=schedule
+            action=${2:-}
+            [[ $action == install || $action == remove || $action == status ]] ||
+                hm_die "schedule needs: install, status or remove"
+            shift 2
+            ;;
+    esac
+
+    while (($#)); do
+        case $1 in
+            --format | --config | --every | --with)
+                (($# >= 2)) || hm_die "$1 needs a value"
+                case $1 in
+                    --format) format=$2 ;;
+                    --config) config=$2 ;;
+                    --every) every=$2 ;;
+                    --with) method=$2 ;;
+                esac
+                shift 2
+                ;;
+            --save) save=yes; shift ;;
+            --quiet) quiet=yes; shift ;;
+            -h | --help) usage; return 0 ;;
+            --version) printf 'health-monitor %s\n' "$HM_VERSION"; return 0 ;;
+            *) hm_die "unknown argument: $1 (see --help)" ;;
+        esac
+    done
+    [[ $format == text || $format == json ]] || hm_die "--format must be text or json"
+    [[ $method == cron || $method == systemd ]] || hm_die "--with must be cron or systemd"
+
+    if [[ $command == schedule && $action != install ]]; then
+        "schedule_$action"
+        return
+    fi
+
+    [[ -n $config ]] || config=$(find_config)
+    config_defaults
+    config_load "$config"
+    config_validate
+
+    if [[ $command == schedule ]]; then
+        schedule_install "$every" "$HM_PROGRAM" "$(readlink -f -- "$config")" "$method"
+        return
+    fi
+
+    if [[ $command == history ]]; then
+        show_history
+        return
+    fi
+    if [[ $command == notify-test ]]; then
+        notify_test
+        return
+    fi
+
+    [[ $save == no ]] || prepare_report_dir
+    EVENT_TYPE=()
+    collect_all
+    reset_alerts
+    history_check
+    analyze_history
+    evaluate_alerts
+    collect_logs
+    # Only --save changes the history and sends notifications, so looking at a
+    # report has no effect. Printing comes last because it can be cut short,
+    # for example by "| head".
+    if [[ $save == yes ]]; then
+        record_history
+        save_reports
+        queue_notifications || hm_warn "cannot write to the notification outbox"
+        send_notifications
+    fi
+    [[ $quiet == yes ]] || "render_$format"
+    status_exit_code
+}
+
+main "$@"
